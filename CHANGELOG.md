@@ -11,9 +11,10 @@ Nothing yet.
 
 ## [0.1.0] - 2026-11-12
 
-Initial release. **Not published**, and not yet `go get`-able: a Go module
-path is its import path, and the one in `go.mod` is provisional pending
-OD-5. See the status note in the README.
+Initial release. **Not published to a registry yet.** The module path is now
+SETTLED (OD-5 resolved, 2026-12-09): `github.com/TitanCognitive/eventium-sdk-go`,
+which the toolchain can `go get` directly once this repository is public. No
+vanity domain and no go-import meta tag are involved.
 
 ### Added
 
