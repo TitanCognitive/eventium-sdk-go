@@ -1374,7 +1374,7 @@
         "type": "object"
       },
       "MarketplaceListing": {
-        "description": "A listing as the deployed API returns it. Fields present only on work/phase6-exchange-20261123 are deliberately absent.",
+        "description": "A listing as the deployed API returns it. Fields that exist only in unreleased work are deliberately absent.",
         "properties": {
           "category": {
             "type": "string"
@@ -2179,7 +2179,7 @@
   "info": {
     "description": "Current Eventium control-plane API for identity and sessions, entitlements, chat and runtime orchestration, API keys, webhooks, hosted MCP, skills, rules, documents, media, marketplace, guest lifecycle, and workspace operations.\n\nThis document is the supported developer contract: public, developer and account-flow operations, each annotated with x-eventium-tier. Platform and memory-engine administration operations are enforced but deliberately not advertised here; omission is not an access control. Tiers and reasoning: https://developer.eventium.ai/docs/reference/api-surface.html",
     "title": "Eventium API",
-    "version": "2026-12-09.3",
+    "version": "2026-12-10.1",
     "x-eventium-error-codes-published": 15,
     "x-eventium-omitted-operations": 48,
     "x-eventium-omitted-schemas": 9,
