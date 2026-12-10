@@ -501,7 +501,7 @@ func TestTheTwelveNamespacesAreReachable(t *testing.T) {
 			t.Errorf("namespace %d is nil", i)
 		}
 	}
-	if client.ContractVersion() != "2026-12-09.3" {
+	if client.ContractVersion() != "2026-12-10.1" {
 		t.Errorf("contract version = %q", client.ContractVersion())
 	}
 }

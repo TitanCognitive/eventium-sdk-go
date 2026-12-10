@@ -194,8 +194,8 @@ func TestTheContractPublishesThirtyFourPaths(t *testing.T) {
 		t.Errorf("the pinned contract changed shape: %d paths, want 37. Re-pin "+
 			"deliberately rather than relaxing this number.", got)
 	}
-	if got := ContractVersion(); got != "2026-12-09.3" {
-		t.Errorf("contract version %q, want 2026-12-09.3", got)
+	if got := ContractVersion(); got != "2026-12-10.1" {
+		t.Errorf("contract version %q, want 2026-12-10.1", got)
 	}
 }
 
