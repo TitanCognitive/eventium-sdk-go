@@ -11,3 +11,9 @@
 module github.com/TitanCognitive/eventium-sdk-go
 
 go 1.22
+
+// v0.1.0 embedded a superseded contract and should not be selected; it is
+// replaced by v0.1.1, which pins the current contract. Retracted so the
+// module proxy does not resolve a stale release. The reason is kept generic
+// on purpose: a retraction notice is public.
+retract v0.1.0

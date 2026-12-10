@@ -25,6 +25,12 @@ package eventium
 var CollectionKeys = []string{
 	"items", "data", "results", "threads", "scopes", "tools",
 	"skills", "endpoints", "deliveries", "events", "listings", "keys",
+	// api_key_scopes/models added 2026-12-02 with the 37/42 re-pin; appended, never inserted.
+	"api_key_scopes", "models",
+	// access_overlays/privileged_grants: GET /api/me/capabilities returns the
+	// CapabilityDocumentV1 with both as arrays (2026-12-09.3 re-pin). Derived by
+	// TestEveryContractCollectionKeyIsRecognised; appended, never inserted.
+	"access_overlays", "privileged_grants",
 }
 
 // PageItems returns the collection inside a page response, or nil.

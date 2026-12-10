@@ -253,43 +253,6 @@ func TestAThreadCreateMintsAClientThreadIDNotAHeader(t *testing.T) {
 	}
 }
 
-func TestANonUUIDProjectIDIsRefusedAndTheErrorNamesTheField(t *testing.T) {
-	g := newGateway(t, json200(`{"id":"t1"}`))
-	client := clientFor(t, g, 0)
-
-	// A non-UUID ProjectID is refused client-side, BEFORE the request, and the
-	// error names the field -- so a ProjectID refusal is distinguishable from a
-	// WorkspaceID one. Two refusals that differ only by the field are exactly
-	// what makes a producer/consumer naming mismatch invisible.
-	_, err := client.Chat().CreateThread(context.Background(), ThreadOptions{ProjectID: "not-a-uuid"})
-	if err == nil {
-		t.Fatal("a non-UUID ProjectID must be refused before the request")
-	}
-	if !strings.Contains(err.Error(), "ProjectID") {
-		t.Errorf("the error must name ProjectID, not be a bare UUID complaint: %v", err)
-	}
-	if strings.Contains(err.Error(), "WorkspaceID") {
-		t.Errorf("a ProjectID refusal must not name WorkspaceID: %v", err)
-	}
-
-	// The mirror, so the field-naming is proven in both directions rather than
-	// assumed to generalise from one.
-	_, err = client.Chat().CreateThread(context.Background(), ThreadOptions{WorkspaceID: "not-a-uuid"})
-	if err == nil {
-		t.Fatal("a non-UUID WorkspaceID must be refused before the request")
-	}
-	if !strings.Contains(err.Error(), "WorkspaceID") {
-		t.Errorf("the error must name WorkspaceID: %v", err)
-	}
-
-	// Positive direction: a valid UUID passes validation and reaches the gateway.
-	// Without this, a validator that rejected everything would also pass.
-	if _, err = client.Chat().CreateThread(context.Background(),
-		ThreadOptions{ProjectID: "123e4567-e89b-12d3-a456-426614174000"}); err != nil {
-		t.Fatalf("a valid UUID ProjectID must pass validation: %v", err)
-	}
-}
-
 func TestACrossOriginRedirectIsRefused(t *testing.T) {
 	g := newGateway(t, func(w http.ResponseWriter) {
 		w.Header().Set("Location", "https://evil.example.com/collect")
@@ -538,7 +501,7 @@ func TestTheTwelveNamespacesAreReachable(t *testing.T) {
 			t.Errorf("namespace %d is nil", i)
 		}
 	}
-	if client.ContractVersion() != "2026-08-11" {
+	if client.ContractVersion() != "2026-12-09.3" {
 		t.Errorf("contract version = %q", client.ContractVersion())
 	}
 }

@@ -189,12 +189,13 @@ func TestEveryPathIsPublished(t *testing.T) {
 }
 
 func TestTheContractPublishesThirtyFourPaths(t *testing.T) {
-	if got := len(ContractPaths()); got != 34 {
-		t.Errorf("the pinned contract changed shape: %d paths, want 34. Re-pin "+
+	// 37 since 2026-12-02: the contract grew to 37 paths / 42 operations on 2026-12-02 (Developer Agent Gateway)
+	if got := len(ContractPaths()); got != 37 {
+		t.Errorf("the pinned contract changed shape: %d paths, want 37. Re-pin "+
 			"deliberately rather than relaxing this number.", got)
 	}
-	if got := ContractVersion(); got != "2026-08-11" {
-		t.Errorf("contract version %q, want 2026-08-11", got)
+	if got := ContractVersion(); got != "2026-12-09.3" {
+		t.Errorf("contract version %q, want 2026-12-09.3", got)
 	}
 }
 

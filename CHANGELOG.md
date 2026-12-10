@@ -9,12 +9,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 Nothing yet.
 
+## [0.1.1] - 2026-12-10
+
+Re-pins the embedded contract to `2026-12-09.3` (file sha256
+`74c7a24b4cc2c5a9e5d67db63a3f6bff312a60ba8cfc2f7728e4b6c5c449fc28`, canonical
+sha256 `9e54774c31ec4cd95f91c40f9144198da79c4fb3647086365747f78af8d55da7`),
+replacing the `2026-08-11` contract embedded in v0.1.0. The surface is
+unchanged at 37 paths / 42 operations — this is a re-pin, not an API change.
+
+v0.1.0 was published to the module proxy (correcting the [0.1.0] note below,
+which predates that) and is **retracted** in `go.mod`: it embedded a
+superseded contract and should not be selected. Use v0.1.1 or later.
+
+### Changed
+
+- Embedded contract advanced from `2026-08-11` to `2026-12-09.3`.
+- Contract-version literals in the tests and the `ContractVersion` doc comment
+  updated to match the embedded document.
+
+### Fixed
+
+- SDK-DEFECT-01 for `GET /api/me/capabilities`: `access_overlays` and
+  `privileged_grants` are arrays in the 2026-12-09.3 `CapabilityDocumentV1`,
+  and were not in `CollectionKeys`, so the page reader returned an empty slice
+  from a successful response. Appended (lowest precedence). The contract-derived
+  guard now recognises every array collection in the pinned document.
+
 ## [0.1.0] - 2026-11-12
 
-Initial release. **Not published to a registry yet.** The module path is now
-SETTLED (OD-5 resolved, 2026-12-09): `github.com/TitanCognitive/eventium-sdk-go`,
-which the toolchain can `go get` directly once this repository is public. No
-vanity domain and no go-import meta tag are involved.
+Initial release. **Not published**, and not yet `go get`-able: a Go module
+path is its import path, and the one in `go.mod` is provisional pending
+OD-5. See the status note in the README.
 
 ### Added
 

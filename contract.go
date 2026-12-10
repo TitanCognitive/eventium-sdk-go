@@ -50,7 +50,7 @@ func loadContract() {
 	})
 }
 
-// ContractVersion is the pinned contract's info.version, e.g. "2026-08-11".
+// ContractVersion is the pinned contract's info.version, e.g. "2026-12-09.3".
 func ContractVersion() string {
 	loadContract()
 	return contractVer
