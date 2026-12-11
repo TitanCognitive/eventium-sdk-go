@@ -9,6 +9,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 Nothing yet.
 
+## [0.1.6] - 2026-12-11
+
+Three operations the contract publishes had no named path in this SDK.
+
+### Added - `dev_agent_models`, `dev_agent_turn`, `developer_mcp_test_catalog`
+
+The path table carried 27 of the 30 entries the other SDKs name. The three absent
+keys are all published by the pinned contract (`2026-12-10.1`, 37 paths) and were
+already embedded in this package:
+
+```
+dev_agent_models            GET   /api/dev/agent/models
+dev_agent_turn              POST  /api/dev/agent/turn
+developer_mcp_test_catalog  GET   /api/developer/mcp-test/catalog
+```
+
+Nothing became unreachable while they were missing — a caller could pass the path
+string directly — so this is a completeness fix rather than a defect repair. It was
+found by independent certification reading the DISTRIBUTED artifact, not the
+repository.
+
+**`TestPathTableMatchesPythonSDK` is the test that detects this, and it had been
+reporting the divergence correctly — to nobody.** It resolves the Python SDK by the
+monorepo-relative path `../python/src/eventium/resources/_shared.py`, which is never
+present in a published module, so it skipped. The skip is honest and
+`EVENTIUM_SDK_PARITY_REQUIRED=1` turns it into a failure — but **the default path is
+the one that runs, and the default was the skip.** An override that CI sets and a
+release does not is a guard for CI, not for the artifact.
+
+Verified with both arms, against the **published PyPI `eventium` 0.1.5 wheel** rather
+than a monorepo sibling, so this is parity between two distributed artifacts:
+
+```
+parity REQUIRED, Python source hidden    exit 1, both parity tests FAIL
+parity REQUIRED, published Python given  exit 0, both parity tests PASS
+```
+
+The control arm matters: without it, a pass only shows the test ran, not that it
+could have failed.
+
+### Changed - a test name said thirty-four while its body asserted thirty-seven
+
+`TestTheContractPublishesThirtyFourPaths` is now
+`TestTheContractPublishesThirtySevenPaths`. The assertion was already correct (37
+paths, version `2026-12-10.1`); only the name was stale, which is the kind of thing a
+reader trusts and a compiler never checks.
+
 ## [0.1.5] - 2026-12-11
 
 Both headline chat operations were unusable against the deployed service, and

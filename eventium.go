@@ -39,7 +39,7 @@ import (
 const DefaultBaseURL = "https://api.eventium.ai"
 
 // Version is this module's version.
-const Version = "0.1.5"
+const Version = "0.1.6"
 
 // Logger receives one line per request. Credentials are already redacted.
 type Logger func(message string)

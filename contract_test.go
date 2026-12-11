@@ -188,7 +188,7 @@ func TestEveryPathIsPublished(t *testing.T) {
 	}
 }
 
-func TestTheContractPublishesThirtyFourPaths(t *testing.T) {
+func TestTheContractPublishesThirtySevenPaths(t *testing.T) {
 	// 37 since 2026-12-02: the contract grew to 37 paths / 42 operations on 2026-12-02 (Developer Agent Gateway)
 	if got := len(ContractPaths()); got != 37 {
 		t.Errorf("the pinned contract changed shape: %d paths, want 37. Re-pin "+
