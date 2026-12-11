@@ -39,7 +39,7 @@ import (
 const DefaultBaseURL = "https://api.eventium.ai"
 
 // Version is this module's version.
-const Version = "0.1.0"
+const Version = "0.1.5"
 
 // Logger receives one line per request. Credentials are already redacted.
 type Logger func(message string)
@@ -365,12 +365,88 @@ type Request struct {
 	Path   string
 	Query  url.Values
 	Body   any
-	// IdempotencyKey is sent as Idempotency-Key, and it unlocks retrying a
-	// write. Without one, a non-idempotent request is not replayed on a
-	// transient failure unless the server itself said it was safe.
+	// IdempotencyKey is the key the CALLER supplied. It is sent as
+	// Idempotency-Key, and it is the ONLY thing that may widen retry
+	// eligibility.
+	//
+	// Since 0.1.5 a key is ALWAYS on the wire for a non-safe method: if you
+	// supply none, the SDK mints one per logical call. Supplying one is still
+	// meaningful for two reasons -- it is yours to reuse across process
+	// restarts, which a minted key cannot be, and it is the only key that
+	// widens this SDK's automatic retry, because the SDK will not replay a
+	// write on the strength of a key it invented itself.
 	IdempotencyKey string
-	RequestID      string
-	Accept         string
+	// mintedIdempotencyKey is the key this SDK minted because the method is
+	// not safe and the caller supplied none. It goes ON THE WIRE and is
+	// INVISIBLE TO THE RETRY RULE.
+	//
+	// THE DISTINCTION IS THE WHOLE POINT. shouldRetry widens replay
+	// eligibility for any non-idempotent method that carries a key, on the
+	// reasoning that the server can deduplicate it. Now that the SDK always
+	// sends a key, feeding a MINTED one into that rule would silently opt
+	// every POST in the SDK into automatic retry -- including the paths where
+	// there is no evidence the server keeps a claim to deduplicate against,
+	// and on those a replay is a genuine duplicate write rather than a safe
+	// one. So the minted key changes the headers and nothing else: observable
+	// retry behaviour is identical to 0.1.4.
+	mintedIdempotencyKey string
+	RequestID            string
+	Accept               string
+}
+
+// isSafeMethod reports whether a method carries no Idempotency-Key, because
+// it changes nothing. Everything else gets one.
+//
+// This is deliberately NOT driven by the contract's `required` flags: the
+// contract declares the header required on five operations, while the
+// gateway's own claim(..., required=True) guard runs on roughly thirty
+// non-safe paths, and the product's web client sets the header on every
+// non-GET/HEAD request without consulting the contract at all. An SDK that
+// implemented the contract exactly would therefore still omit the header
+// everywhere the two disagree, and would break again the day a thirty-first
+// path is added. Sending one where it is not required costs a header;
+// omitting one where it is required costs a 422.
+func isSafeMethod(method string) bool {
+	switch strings.ToUpper(method) {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	return false
+}
+
+// wireIdempotencyKey is the value that goes in the header: the caller's key
+// if there is one, otherwise the minted fallback.
+func (r *Request) wireIdempotencyKey() string {
+	if r.IdempotencyKey != "" {
+		return r.IdempotencyKey
+	}
+	return r.mintedIdempotencyKey
+}
+
+// mintIdempotencyKeyOnce mints the fallback key, ONCE, for this logical call.
+//
+// Called before the retry loop rather than inside it, which is the property
+// that makes the whole scheme safe: every attempt of one logical call presents
+// the SAME key, so a gateway that already applied an attempt whose response
+// was lost returns that result instead of applying the write twice. Minting
+// per attempt would hand the server a fresh identity each time and
+// deduplicate nothing.
+// The error is returned rather than swallowed: a failed mint would otherwise
+// send the request with NO key, which the gateway answers 422 -- a confusing
+// validation failure standing in for "this machine has no entropy source".
+func (r *Request) mintIdempotencyKeyOnce() error {
+	if isSafeMethod(r.Method) {
+		return nil
+	}
+	if r.IdempotencyKey != "" || r.mintedIdempotencyKey != "" {
+		return nil
+	}
+	minted, err := newUUIDv4()
+	if err != nil {
+		return err
+	}
+	r.mintedIdempotencyKey = minted
+	return nil
 }
 
 // NewRequest describes a request against an absolute gateway path.
@@ -433,8 +509,8 @@ func (c *Client) newHTTPRequest(ctx context.Context, request *Request) (*http.Re
 	if name, value, ok := c.credentialHeader(); ok {
 		httpRequest.Header.Set(name, value)
 	}
-	if request.IdempotencyKey != "" {
-		httpRequest.Header.Set("Idempotency-Key", request.IdempotencyKey)
+	if key := request.wireIdempotencyKey(); key != "" {
+		httpRequest.Header.Set("Idempotency-Key", key)
 	}
 	if request.RequestID != "" {
 		httpRequest.Header.Set("X-Request-ID", request.RequestID)
@@ -464,6 +540,13 @@ func decodeBody(response *http.Response, out *any) error {
 // The returned value is a decoded any (map, slice or scalar); use the Page
 // helpers to read a collection out of it.
 func (c *Client) Do(ctx context.Context, request *Request) (any, error) {
+	// ONE key for this logical call, minted here rather than inside the loop
+	// below so that every retry presents the same value. See
+	// Request.mintIdempotencyKeyOnce.
+	if err := request.mintIdempotencyKeyOnce(); err != nil {
+		return nil, err
+	}
+
 	for attempt := 0; ; attempt++ {
 		name, value, ok := c.credentialHeader()
 		credential := "none"
@@ -484,6 +567,10 @@ func (c *Client) Do(ctx context.Context, request *Request) (any, error) {
 		if err == nil {
 			return value2, nil
 		}
+		// request.IdempotencyKey, NOT request.wireIdempotencyKey(). Only a
+		// key the caller chose may widen replay eligibility; a key this SDK
+		// minted for itself must not, or sending one everywhere would quietly
+		// turn every POST into a retrying POST.
 		if !shouldRetry(err, request.Method, request.IdempotencyKey, attempt, c.cfg.maxRetries) {
 			return nil, err
 		}

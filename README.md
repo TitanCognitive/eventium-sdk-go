@@ -135,13 +135,42 @@ on a transient failure unless the server itself said `retryable: true`: it
 may already have been applied, and a silent duplicate is worse than a visible
 error.
 
+### `Idempotency-Key` is always sent
+
+Since **0.1.5** every non-safe request (anything but `GET`, `HEAD` and
+`OPTIONS`) carries an `Idempotency-Key`. The gateway *requires* it -- a thread
+create without one is `422 VALIDATION_FAILED` -- so this is not an
+optimisation. The key is minted once per logical call and re-sent unchanged
+across this SDK's own retries, so a replayed attempt is deduplicated by the
+server rather than applied twice.
+
+A **minted** key deliberately does **not** widen retry eligibility. Only a key
+*you* supplied does that, which leaves the retry behaviour above exactly as it
+was: the SDK will not replay a write on the strength of a key it invented
+itself.
+
 ## Streaming chat
 
 `/api/chat/stream` is NDJSON, not SSE, and it carries failures *inside* a
 200: the status is sent before the first token exists.
 
+**A stream needs a thread.** `threadID` is required: create a thread, then
+stream against its id. Through 0.1.4 it was one of five positional strings and
+defaulted to absent, and the call this README used to print built a request
+the gateway refuses.
+
 ```go
-stream, err := client.Chat().Stream(ctx, "hello", "", "", "")
+// 1. Create the thread. ThreadOptions.Mode is "single" or "multi".
+created, err := client.Chat().CreateThread(ctx, eventium.ThreadOptions{})
+if err != nil {
+    return err
+}
+thread, _ := created.(map[string]any)
+threadID, _ := thread["id"].(string)
+
+// 2. Stream against its id. StreamOptions.Mode is "auto", "write" or
+//    "rule" -- a DIFFERENT enum from ThreadOptions.Mode.
+stream, err := client.Chat().Stream(ctx, "hello", threadID, eventium.StreamOptions{})
 if err != nil {
     return err
 }
@@ -163,6 +192,31 @@ if !stream.Completed() {
     fmt.Println("resume from", stream.LastEventID())
 }
 ```
+
+### Resuming a turn: re-send the same `ClientRequestID`
+
+`ClientRequestID` is the turn's **durable execution identity**, not a trace
+id. To resume, pass back *both* the `LastEventID` you reached **and the same
+`ClientRequestID` you sent originally**:
+
+```go
+// Mint it up front, so you still have it after a disconnect.
+requestID, err := eventium.NewClientRequestID()
+if err != nil {
+    return err
+}
+
+stream, err := client.Chat().Stream(ctx, "hello", threadID, eventium.StreamOptions{
+    ClientRequestID: requestID,
+    LastEventID:     cursor,
+})
+```
+
+A reconnect carrying an **unknown** `ClientRequestID` does not fail loudly --
+the server treats it as a new turn and dispatches a **second execution**
+instead of re-attaching to the first. That is a silent duplicate run, billed
+and answered twice, rather than a visible error. Keep the value for as long as
+you might reconnect.
 
 The event payload lives under `data` (`data.delta`, then `data.text`, then
 `data.content`). The envelope is observed behaviour: the contract types this

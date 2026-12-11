@@ -50,6 +50,14 @@ func newGateway(t *testing.T, responses ...func(http.ResponseWriter)) *gateway {
 		})
 		g.mu.Unlock()
 
+		// The guard runs BEFORE the scripted response and does not consume
+		// one: a refused request is answered 422 and the test's queued
+		// response stays waiting for a conforming request, which is what the
+		// real gateway does too.
+		if field := missingRequiredHeader(r.Method, r.URL.Path, r.Header.Get); field != "" {
+			write422(w, field)
+			return
+		}
 		if index < len(g.responses) {
 			g.responses[index](w)
 			return
@@ -84,6 +92,14 @@ func (g *gateway) last() recorded {
 		return recorded{}
 	}
 	return g.requests[len(g.requests)-1]
+}
+
+// all returns every request in arrival order -- needed to compare one
+// attempt of a logical call against the next.
+func (g *gateway) all() []recorded {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]recorded{}, g.requests...)
 }
 
 func json200(body string) func(http.ResponseWriter) {
@@ -233,7 +249,7 @@ func TestAStatedRetryableUnlocksAWrite(t *testing.T) {
 	}
 }
 
-func TestAThreadCreateMintsAClientThreadIDNotAHeader(t *testing.T) {
+func TestAThreadCreateMintsAClientThreadIDAndAnIdempotencyKey(t *testing.T) {
 	g := newGateway(t, json200(`{"id":"t1"}`))
 	client := clientFor(t, g, 0)
 
@@ -241,15 +257,229 @@ func TestAThreadCreateMintsAClientThreadIDNotAHeader(t *testing.T) {
 		t.Fatalf("create thread: %v", err)
 	}
 	last := g.last()
-	// No Idempotency-Key: the idempotency is the gateway's, through
-	// client_thread_id -> source_id, and Python and C send none either. An
-	// operation that retries in one language and not another is a
-	// portability trap.
-	if key := last.headers.Get("Idempotency-Key"); key != "" {
-		t.Errorf("this SDK must not be the only one that retries a thread create: %q", key)
+
+	// INVERTED 2026-12-11. This assertion read
+	//
+	//	if key := last.headers.Get("Idempotency-Key"); key != "" { t.Errorf(...) }
+	//
+	// so it encoded the DEFECT as the expectation: it would have failed this
+	// fix and passed the bug. Against production, a thread create with no
+	// Idempotency-Key is 422 VALIDATION_FAILED with details.field =
+	// "Idempotency-Key", so the old assertion was pinning the SDK to a
+	// request the gateway refuses. Its stated reason -- that a key would
+	// unlock retry in this SDK alone -- is separately addressed: the minted
+	// key is invisible to the retry rule, which
+	// TestAMintedKeyDoesNotWidenRetryEligibility proves.
+	key := last.headers.Get("Idempotency-Key")
+	if key == "" {
+		t.Error("a thread create must carry an Idempotency-Key; without one it is a 422")
 	}
+	if len(key) != 36 {
+		t.Errorf("the minted key should be a UUID, got %q", key)
+	}
+
+	// client_thread_id is ALSO minted. The two are different mechanisms, not
+	// alternatives: client_thread_id is the gateway's source_id for the
+	// thread, the header is its idempotency claim for the request.
 	if !strings.Contains(last.body, "client_thread_id") {
-		t.Errorf("a minted client_thread_id is what makes a repeat safe: %s", last.body)
+		t.Errorf("client_thread_id is what makes a repeat return the same thread: %s", last.body)
+	}
+}
+
+func TestAMintedKeyIsStableAcrossTheRetriesOfOneLogicalCall(t *testing.T) {
+	// The property the whole scheme rests on. A key minted per ATTEMPT would
+	// hand the gateway a fresh identity each time and deduplicate nothing, so
+	// minting happens once, outside the retry loop.
+	g := newGateway(t,
+		status(503, `{"error":{"code":"X","retryable":true}}`),
+		json200(`{}`))
+	client := clientFor(t, g, 3)
+
+	if _, err := client.Webhooks().SendTest(context.Background(), "ping", "", nil); err != nil {
+		t.Fatalf("send test: %v", err)
+	}
+	if g.count() != 2 {
+		t.Fatalf("the server statement should permit a replay, got %d", g.count())
+	}
+
+	all := g.all()
+	first := all[0].headers.Get("Idempotency-Key")
+	second := all[1].headers.Get("Idempotency-Key")
+	if first == "" || second == "" {
+		t.Fatalf("both attempts should carry a key, got %q and %q", first, second)
+	}
+	if first != second {
+		t.Errorf("a retry of ONE logical call must present the SAME key, or the "+
+			"gateway has nothing to deduplicate against: %q then %q", first, second)
+	}
+}
+
+func TestAMintedKeyDoesNotWidenRetryEligibility(t *testing.T) {
+	// The regression this pairs with is subtle and would have been invisible:
+	// shouldRetry unlocks replay for a non-idempotent method that carries a
+	// key. Now that the SDK always sends one, feeding the MINTED key into
+	// that rule would silently opt every POST into automatic retry -- a
+	// genuine duplicate write on any path where the server keeps no claim to
+	// deduplicate against. So the minted key must be on the wire and
+	// invisible to the retry rule, and this test is what says so: the request
+	// below carries a key and still must not be replayed.
+	g := newGateway(t, status(503, `{}`), status(503, `{}`))
+	client := clientFor(t, g, 3)
+
+	_, err := client.Webhooks().SendTest(context.Background(), "ping", "", nil)
+	if err == nil {
+		t.Fatal("expected the 503 to be returned, not retried away")
+	}
+	if g.count() != 1 {
+		t.Errorf("a write whose only key was minted by this SDK must not be "+
+			"replayed, got %d requests", g.count())
+	}
+	if g.last().headers.Get("Idempotency-Key") == "" {
+		t.Error("...while still having sent the header, which is the whole point")
+	}
+}
+
+func TestACreatedThreadIsReadableWhetherOrNotItIsEnveloped(t *testing.T) {
+	// THE DEFECT THIS COVERS WAS MASKED BY THE HEADER DEFECT. The live create
+	// answers {"schema_version":"1.0","thread":{...}}, so a caller reading
+	// created["id"] off the top level -- which this module's own README
+	// demonstrated -- got nothing from a SUCCESSFUL create. Nobody saw it,
+	// because the same call was 422ing before it ever returned a body. You
+	// cannot find a parsing bug on a request that never succeeds.
+	g := newGateway(t, json200(
+		`{"schema_version":"1.0","thread":{"id":"t-enveloped","mode":"single"}}`))
+	client := clientFor(t, g, 0)
+
+	created, err := client.Chat().CreateThread(context.Background(), ThreadOptions{})
+	if err != nil {
+		t.Fatalf("create thread: %v", err)
+	}
+	thread, ok := created.(map[string]any)
+	if !ok {
+		t.Fatalf("expected an object, got %T", created)
+	}
+	if thread["id"] != "t-enveloped" {
+		t.Errorf("the envelope must be unwrapped, or created[\"id\"] is nil: %v", thread)
+	}
+	if thread["mode"] != "single" {
+		t.Errorf("expected the inner thread object, got %v", thread)
+	}
+
+	// The flat shape still works: the contract declares NO schema for that
+	// 201, so it cannot adjudicate which is canonical, and fixtures use both.
+	g2 := newGateway(t, json200(`{"id":"t-flat","mode":"multi"}`))
+	client2 := clientFor(t, g2, 0)
+	created2, err := client2.Chat().CreateThread(context.Background(), ThreadOptions{})
+	if err != nil {
+		t.Fatalf("create thread: %v", err)
+	}
+	thread2, ok := created2.(map[string]any)
+	if !ok {
+		t.Fatalf("expected an object, got %T", created2)
+	}
+	if thread2["id"] != "t-flat" || thread2["mode"] != "multi" {
+		t.Errorf("the flat shape must still be accepted: %v", thread2)
+	}
+}
+
+func TestBothWorkspaceSelectionsArePostedBecausePutIsNotRouted(t *testing.T) {
+	// Measured against production: PUT answers 405 method not allowed, POST
+	// is routed, and the pinned contract declares POST for both. The 405
+	// arrives in the PROXY's envelope ({"code":405,...}) rather than
+	// eventium.error.v1, so it never reached this SDK's error handling as a
+	// recognisable API error -- which is most of why a wrong verb survived
+	// four releases on two operations.
+	selection := map[string]any{"agent_id": "a1"}
+
+	g := newGateway(t, json200(`{}`))
+	client := clientFor(t, g, 0)
+	if _, err := client.Workspaces().SelectAgent(
+		context.Background(), testThread, selection); err != nil {
+		t.Fatalf("select agent: %v", err)
+	}
+	if g.last().method != http.MethodPost {
+		t.Errorf("PUT is not routed for this path, got %s", g.last().method)
+	}
+
+	g2 := newGateway(t, json200(`{}`))
+	client2 := clientFor(t, g2, 0)
+	if _, err := client2.Workspaces().SelectMemory(
+		context.Background(), testThread, selection); err != nil {
+		t.Fatalf("select memory: %v", err)
+	}
+	if g2.last().method != http.MethodPost {
+		t.Errorf("PUT is not routed for this path, got %s", g2.last().method)
+	}
+}
+
+// -------------------------------------------------------------------------
+// The guard itself. A guard nobody tried to defeat is a guard nobody tested.
+// -------------------------------------------------------------------------
+
+func TestTheGuardRefusesANonSafeRequestWithNoKeyWhateverThePath(t *testing.T) {
+	// Rule 2, the one the contract cannot express. /api/documents/ingest is
+	// NOT one of the five operations the contract marks Idempotency-Key
+	// required on, and the guard must still refuse it: the gateway's own
+	// idempotency claim runs on far more paths than the contract declares.
+	//
+	// Driven directly rather than through a resource, because every resource
+	// now sends a key -- which is the point, and also means a resource call
+	// cannot reach this branch.
+	none := func(string) string { return "" }
+	if field := missingRequiredHeader(
+		http.MethodPost, "/api/documents/ingest", none); field != "Idempotency-Key" {
+		t.Errorf("a keyless POST must be refused on ANY path, not just the five "+
+			"declared; got %q", field)
+	}
+
+	// A GET is safe and carries no key, so it must NOT be refused.
+	if field := missingRequiredHeader(
+		http.MethodGet, "/api/me/scopes", none); field != "" {
+		t.Errorf("a safe method must not be required to carry a key, got %q", field)
+	}
+
+	// Supplying the key clears it.
+	supplied := func(string) string { return "k" }
+	if field := missingRequiredHeader(
+		http.MethodPost, "/api/documents/ingest", supplied); field != "" {
+		t.Errorf("a supplied key must clear the refusal, got %q", field)
+	}
+}
+
+func TestTheRequiredHeaderSetIsDerivedFromTheContractAndIsNotEmpty(t *testing.T) {
+	// The instrument check. Every parameter in the pinned contract is a $ref,
+	// so a scan that does not resolve them finds ZERO required headers and
+	// reports a clean result -- which is indistinguishable from "the SDK
+	// conforms". If this ever returns an empty set, the guard is vacuous and
+	// every conformance test built on it proves nothing.
+	rules := contractRequiredHeaders()
+	if len(rules) == 0 {
+		t.Fatal("no required headers found in the pinned contract: either the " +
+			"contract changed or the $ref resolution broke, and in both cases " +
+			"the gateway guard is now vacuous")
+	}
+
+	idempotency := 0
+	for _, rule := range rules {
+		for _, name := range rule.headers {
+			if name == "Idempotency-Key" {
+				idempotency++
+			}
+		}
+	}
+	if idempotency != 5 {
+		t.Errorf("the contract declares Idempotency-Key required on five "+
+			"operations, found %d", idempotency)
+	}
+
+	// Templated paths must actually match concrete ones, or Rule 1 silently
+	// never fires on the two operations that carry a path parameter.
+	if !pathMatches("/api/workspaces/{workspace_id}/agent-selection",
+		"/api/workspaces/"+testThread+"/agent-selection") {
+		t.Error("a templated path must match a concrete one")
+	}
+	if pathMatches("/api/chat/threads", "/api/chat/stream") {
+		t.Error("different paths must not match")
 	}
 }
 

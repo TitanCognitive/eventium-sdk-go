@@ -54,20 +54,64 @@ func requireUUID(value, name string) error {
 	return nil
 }
 
-// newClientThreadID mints a UUIDv4 from the OS entropy source.
+// newUUIDv4 mints a UUIDv4 from the OS entropy source.
 //
 // Not a uuid dependency: one function is not worth a module in a library
 // other people's builds must fetch.
-func newClientThreadID() (string, error) {
+func newUUIDv4() (string, error) {
 	var bytes [16]byte
 	if _, err := rand.Read(bytes[:]); err != nil {
-		return "", fmt.Errorf("eventium: no entropy source for a client thread id: %w", err)
+		return "", fmt.Errorf("eventium: no entropy source for a generated id: %w", err)
 	}
 	bytes[6] = (bytes[6] & 0x0f) | 0x40 // version 4
 	bytes[8] = (bytes[8] & 0x3f) | 0x80 // variant 1
 	hexed := hex.EncodeToString(bytes[:])
 	return hexed[0:8] + "-" + hexed[8:12] + "-" + hexed[12:16] + "-" +
 		hexed[16:20] + "-" + hexed[20:32], nil
+}
+
+// newClientThreadID mints a client-side thread id, the gateway's source_id.
+func newClientThreadID() (string, error) { return newUUIDv4() }
+
+// NewClientRequestID mints a client_request_id for one streamed turn.
+//
+// This is the turn's DURABLE EXECUTION IDENTITY, not a trace id. The gateway
+// uses it to decide whether an arriving request is a new turn or a reconnect
+// to one already running, so a reconnect carrying an unknown value makes the
+// server dispatch a SECOND execution rather than re-attaching to the first --
+// a silent duplicate run, billed and answered twice, rather than a visible
+// error.
+//
+// Stream mints one when you pass an empty string, which is correct for a turn
+// you will not resume. This is exported because resuming requires re-sending
+// the SAME value, so a caller who intends to reconnect must be able to mint
+// one and keep it.
+func NewClientRequestID() (string, error) { return newUUIDv4() }
+
+// unwrapThread unwraps the envelope POST /api/chat/threads returns.
+//
+// Measured on the live gateway, the create answers
+// {"schema_version": "1.0", "thread": {...}}, while GET /api/chat/threads
+// yields bare thread objects inside `items`. A caller reading created["id"]
+// off the top level -- which is what this module's own README demonstrated --
+// got nothing from a SUCCESSFUL create.
+//
+// This defect was MASKED by the missing Idempotency-Key: the same call 422'd,
+// so the response path was never reached. You cannot find a parsing bug on a
+// request that never succeeds, which is why fixing the header revealed it.
+//
+// Both shapes are accepted rather than the enveloped one alone: the contract
+// declares NO schema for that 201, so it cannot adjudicate which is
+// canonical, and several fixtures return the thread flat.
+func unwrapThread(payload any) any {
+	outer, ok := payload.(map[string]any)
+	if !ok {
+		return payload
+	}
+	if inner, ok := outer["thread"].(map[string]any); ok {
+		return inner
+	}
+	return payload
 }
 
 type namespace struct{ client *Client }
@@ -375,9 +419,25 @@ type ThreadOptions struct {
 // a second one -- which is what makes a retried create safe. One is minted
 // when empty.
 //
-// No Idempotency-Key is sent, matching the Python and C SDKs: the
-// idempotency here is the gateway's, and an operation that retries in one
-// language and not another is a portability trap.
+// CORRECTED 2026-12-11. What stood here said no Idempotency-Key was sent,
+// "matching the Python and C SDKs", and argued that sending one would be a
+// portability trap because it would unlock automatic retry in this SDK alone.
+// The reasoning was coherent and its premise was false. Measured against
+// production:
+//
+//	POST /api/chat/threads, no Idempotency-Key
+//	  -> 422 VALIDATION_FAILED, details.field = "Idempotency-Key",
+//	     "Idempotency-Key is required."
+//	with the header
+//	  -> 201, thread created
+//
+// So the header is not an optional optimisation, it is the difference between
+// a thread and a refusal. A key is now minted in the transport layer for every
+// non-safe method. The portability objection is answered rather than
+// overridden, on two counts: the key is minted in every language, so no
+// asymmetry is created; and a MINTED key deliberately does not widen retry
+// eligibility, so the retry behaviour the old comment was protecting is
+// unchanged. See Request.mintedIdempotencyKey.
 func (n *Chat) CreateThread(ctx context.Context, options ThreadOptions) (any, error) {
 	mode := options.Mode
 	if mode == "" {
@@ -422,8 +482,39 @@ func (n *Chat) CreateThread(ctx context.Context, options ThreadOptions) (any, er
 			body[key] = value
 		}
 	}
-	return n.client.Do(ctx,
+	created, err := n.client.Do(ctx,
 		NewRequest(http.MethodPost, pathFor("chat_threads")).WithBody(body))
+	if err != nil {
+		return nil, err
+	}
+	return unwrapThread(created), nil
+}
+
+// StreamOptions carries the optional arguments of Stream.
+//
+// A struct rather than more positional strings: Stream already took five, and
+// the correct body needs three more. ThreadOptions sets the precedent.
+type StreamOptions struct {
+	// Mode is "auto", "write" or "rule" -- a DIFFERENT closed set from
+	// ThreadOptions.Mode's "single"/"multi". The two do not overlap, so
+	// conflating them sends a value this operation accepts none of. Empty
+	// means "auto", which is also the server's default.
+	Mode string
+	// ClientRequestID is the turn's DURABLE EXECUTION IDENTITY, not a trace
+	// id. To resume, pass the SAME value you sent originally together with
+	// LastEventID. A reconnect carrying an unknown value makes the server
+	// dispatch a SECOND execution instead of re-attaching to the first -- a
+	// silent duplicate run rather than a visible error. One is minted when
+	// empty; use NewClientRequestID to mint one you can keep.
+	ClientRequestID string
+	// MessageID is the message's own UUID. Required by the server and NOT
+	// surfaced at the top level of the published schema, so a reader of the
+	// contract alone would not know to send it. One is minted when empty.
+	MessageID string
+	// WorkspaceID is not a contract field for this operation; see Stream.
+	WorkspaceID string
+	// LastEventID resumes an interrupted turn. Send ClientRequestID with it.
+	LastEventID string
 }
 
 // Stream opens a streamed turn with POST /api/chat/stream.
@@ -431,32 +522,97 @@ func (n *Chat) CreateThread(ctx context.Context, options ThreadOptions) (any, er
 // The HTTP status is checked before this returns, so an authentication or
 // entitlement failure is an error here rather than an empty stream. Close
 // the returned stream when done.
-func (n *Chat) Stream(ctx context.Context, message, threadID, workspaceID,
-	lastEventID string) (*ChatStream, error) {
+//
+// THE BODY WAS WRONG IN EVERY RELEASE THROUGH 0.1.4. It sent
+// {"message": "<text>"}, which the gateway refuses outright with
+// 422 VALIDATION_FAILED, "message must be an object.". Walked against
+// production, the real required set is schema_version, thread_id,
+// client_request_id, message (an OBJECT whose id is a UUID) and mode.
+//
+// threadID is now REQUIRED. It was one of five positional strings and
+// defaulted to absent, which made the documented call construct a request
+// that cannot succeed. Create a thread first and stream against its id.
+func (n *Chat) Stream(ctx context.Context, message, threadID string,
+	options StreamOptions) (*ChatStream, error) {
 	if err := requireText(message, "message"); err != nil {
 		return nil, err
 	}
-	if workspaceID != "" {
-		if err := requireUUID(workspaceID, "workspaceID"); err != nil {
+	// REQUIRED, and it was not. threadID was one of five positional strings
+	// and defaulted to absent, which made the documented call construct a
+	// request that cannot succeed.
+	if err := requireUUID(threadID, "threadID"); err != nil {
+		return nil, err
+	}
+	mode := options.Mode
+	if mode == "" {
+		// OPTIONAL server-side, where it also defaults to "auto". The SDK
+		// defaults and sends it rather than demanding it.
+		mode = "auto"
+	}
+	if mode != "auto" && mode != "write" && mode != "rule" {
+		return nil, fmt.Errorf(
+			"eventium: mode must be \"auto\", \"write\" or \"rule\", got %q", mode)
+	}
+	if options.WorkspaceID != "" {
+		if err := requireUUID(options.WorkspaceID, "WorkspaceID"); err != nil {
 			return nil, err
 		}
 	}
 
-	body := map[string]any{"message": message}
-	if threadID != "" {
-		body["thread_id"] = threadID
+	clientRequestID := options.ClientRequestID
+	if clientRequestID == "" {
+		minted, err := NewClientRequestID()
+		if err != nil {
+			return nil, err
+		}
+		clientRequestID = minted
+	} else if err := requireUUID(clientRequestID, "ClientRequestID"); err != nil {
+		return nil, err
 	}
-	if workspaceID != "" {
-		body["workspace_id"] = workspaceID
+
+	messageID := options.MessageID
+	if messageID == "" {
+		minted, err := newUUIDv4()
+		if err != nil {
+			return nil, err
+		}
+		messageID = minted
+	} else if err := requireUUID(messageID, "MessageID"); err != nil {
+		return nil, err
+	}
+
+	body := map[string]any{
+		"schema_version":    "1.0",
+		"thread_id":         threadID,
+		"client_request_id": clientRequestID,
+		"message": map[string]any{
+			"id":      messageID,
+			"content": message,
+		},
+		"mode": mode,
+	}
+	// NOT a contract field for this operation -- workspace_id belongs to
+	// thread creation. Kept because it was already being sent and removing it
+	// would break a caller for no measured gain.
+	if options.WorkspaceID != "" {
+		body["workspace_id"] = options.WorkspaceID
 	}
 
 	request := NewRequest(http.MethodPost, pathFor("chat_stream")).WithBody(body)
 	request.Accept = "application/x-ndjson"
+	// This path builds its own http.Request instead of going through Do, so
+	// it does not inherit Do's minting and has to ask for the key itself.
+	// Without this the one operation that most needs the header would be the
+	// only one not sending it.
+	if err := request.mintIdempotencyKeyOnce(); err != nil {
+		return nil, err
+	}
 
 	httpRequest, err := n.client.newHTTPRequest(ctx, request)
 	if err != nil {
 		return nil, err
 	}
+	lastEventID := options.LastEventID
 	if lastEventID != "" {
 		httpRequest.Header.Set("Last-Event-ID", lastEventID)
 	}
@@ -572,22 +728,32 @@ func (n *Media) InitUpload(ctx context.Context, descriptor map[string]any,
 	return n.client.Do(ctx, request)
 }
 
-// SelectAgent calls PUT /api/workspaces/{workspace_id}/agent-selection.
+// SelectAgent calls POST /api/workspaces/{workspace_id}/agent-selection.
+//
+// WAS PUT THROUGH 0.1.4, AND PUT IS NOT ROUTED. Measured against production:
+// PUT answers 405 method not allowed, POST is routed, and the pinned contract
+// declares POST for both selection operations. The 405 arrives in the PROXY's
+// envelope ({"code":405,...}) rather than eventium.error.v1, so it never
+// reached this SDK's error handling as a recognisable API error -- which is
+// much of why a wrong verb survived four releases on two operations.
 func (n *Workspaces) SelectAgent(ctx context.Context, workspaceID string,
 	selection map[string]any) (any, error) {
 	if err := requireUUID(workspaceID, "workspaceID"); err != nil {
 		return nil, err
 	}
 	path := fillPath(pathFor("workspace_agent_selection"), "workspace_id", workspaceID)
-	return n.client.Do(ctx, NewRequest(http.MethodPut, path).WithBody(selection))
+	return n.client.Do(ctx, NewRequest(http.MethodPost, path).WithBody(selection))
 }
 
-// SelectMemory calls PUT /api/workspaces/{workspace_id}/memory-selection.
+// SelectMemory calls POST /api/workspaces/{workspace_id}/memory-selection.
+//
+// WAS PUT THROUGH 0.1.4. See SelectAgent: the contract declares POST for both
+// selection operations and PUT is not routed.
 func (n *Workspaces) SelectMemory(ctx context.Context, workspaceID string,
 	selection map[string]any) (any, error) {
 	if err := requireUUID(workspaceID, "workspaceID"); err != nil {
 		return nil, err
 	}
 	path := fillPath(pathFor("workspace_memory_selection"), "workspace_id", workspaceID)
-	return n.client.Do(ctx, NewRequest(http.MethodPut, path).WithBody(selection))
+	return n.client.Do(ctx, NewRequest(http.MethodPost, path).WithBody(selection))
 }

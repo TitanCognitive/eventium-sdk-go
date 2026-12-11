@@ -31,12 +31,12 @@ import (
 // Adding one means fetching it first. "It looks like the docs live there"
 // is how /sdks/python/ got shipped.
 var verifiedURLs = map[string]string{
-	"https://api.eventium.ai":                     "2026-11-11",
-	"https://developer.eventium.ai/sdks/":         "2026-11-11",
-	"https://www.eventium.ai/contact":             "2026-11-11",
-	"https://www.apache.org/licenses/LICENSE-2.0": "2026-11-11",
-	"https://keepachangelog.com/en/1.1.0/":        "2026-11-12",
-	"https://semver.org/":                         "2026-11-12",
+	"https://api.eventium.ai":                                      "2026-11-11",
+	"https://developer.eventium.ai/sdks/":                          "2026-11-11",
+	"https://www.eventium.ai/contact":                              "2026-11-11",
+	"https://www.apache.org/licenses/LICENSE-2.0":                  "2026-11-11",
+	"https://keepachangelog.com/en/1.1.0/":                         "2026-11-12",
+	"https://semver.org/":                                          "2026-11-12",
 	"https://pkg.go.dev/github.com/TitanCognitive/eventium-sdk-go": "", // page exists once the module is published
 }
 
@@ -172,11 +172,38 @@ func TestTheReadmeLinksOnlyExamplesThatExist(t *testing.T) {
 }
 
 func TestTheChangelogIsPresentAndVersioned(t *testing.T) {
+	// STRENGTHENED 2026-12-11. The previous form asserted a hard-coded
+	// "## [0.1.0]" plus mere MEMBERSHIP of Version in the changelog text.
+	//
+	// Membership is satisfied FOREVER by the first entry ever written, so
+	// this guard stayed green while THIS TREE's Version sat at "0.1.0"
+	// after its own changelog had released 0.1.1 -- a partial bump, and
+	// Version feeds the User-Agent, so the literal and the release it
+	// accompanies disagreed. Asserting that the NEWEST RELEASED heading
+	// EQUALS Version makes both halves of a partial bump red, which is the
+	// only form that catches it.
+	//
+	// Scope note, because it is the trap next door: this test compares the
+	// tree against ITSELF, and that is all it can do. It is NOT evidence of
+	// what is published -- the module proxy is append-only and is the only
+	// authority for that. v0.1.2 through v0.1.4 exist on the proxy and
+	// appear in NO branch of this monorepo, so a version derived from this
+	// tree would have collided with a published one.
 	changelog := readMetadataFile(t, "CHANGELOG.md")
-	if !strings.Contains(changelog, "## [0.1.0]") {
-		t.Error("the changelog must carry an entry for the current version")
+
+	headings := regexp.MustCompile(`(?m)^## \[([^\]]+)\]`).FindAllStringSubmatch(changelog, -1)
+	var released []string
+	for _, match := range headings {
+		if !strings.EqualFold(match[1], "Unreleased") {
+			released = append(released, match[1])
+		}
 	}
-	if !strings.Contains(changelog, Version) {
-		t.Errorf("the changelog does not mention the module version %q", Version)
+	if len(released) == 0 {
+		t.Fatal("no `## [version]` heading in CHANGELOG.md, so the check below proves nothing")
+	}
+	if released[0] != Version {
+		t.Errorf("Version is %q but the newest released changelog entry is %q; "+
+			"a partial bump leaves the User-Agent reporting the wrong release",
+			Version, released[0])
 	}
 }
